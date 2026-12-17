@@ -1,0 +1,15 @@
+id = "youtube"
+version = "0.1.0"
+kinds = ["youtube.liked"]
+icon = "video"
+protocol = "0.3.0"
+requires_provider = "google@0.1.0#06a817e1e7bdbba2ab484c5ee389d51906f2abe294363b12bae87d37c098fa39"
+
+[execution."youtube.liked"]
+automatic_retry = true
+requires = ["expressions", "batch", "http", "paged-reads"]
+
+[[credential_bindings]]
+type = "youtube"
+kinds = ["youtube.liked"]
+required = true
