@@ -25,6 +25,7 @@ def check(args):
         if path == "/token":
             return oauth.exchange(method, path, headers, raw)
         assert method == "GET" and not raw and headers["x-fixture-origin"] == ORIGIN
+        assert headers["Accept"] == "application/json"
         assert headers["Authorization"] in ["Bearer access-native", "Bearer access-youtube"]
         calls.append(path)
         url = urlsplit(path)
@@ -35,6 +36,10 @@ def check(args):
         n = len(calls)
         if mode == "empty":
             return 200, {}
+        if mode == "invalid-json":
+            return 200, b"not-json"
+        if mode == "unavailable":
+            return 503, b"unavailable"
         if mode == "repeat":
             return 200, {"nextPageToken": token}
         if mode == "bad-id":
@@ -115,6 +120,7 @@ def check(args):
             ("repeat", CONFIG, 1, False), ("bad-id", {}, 1, False),
             ("too-many", CONFIG, 1, False), ("bad-token", {"pageToken":"bad token"}, 0, False),
             ("quota", {}, 1, False), ("expired", {}, 1, False), ("rate", {}, 1, False),
+            ("invalid-json", {}, 1, False), ("unavailable", {}, 1, False),
             ("limit", {}, 1, True), ("oversize", {}, 1, False),
             ("aggregate", {"maxPages":5}, 5, True), ("overflow", {"maxPages":5}, 5, False),
         ]:
@@ -125,14 +131,27 @@ def check(args):
                 assert "access-" not in json.dumps(result) and "sentinel" not in json.dumps(result)
                 assert len(calls) == count and result["status"] == ("succeeded" if ok else "failed"), (
                     mode, node, len(calls), result.get("error"))
+                if not ok:
+                    expected = {"quota":"quota or rate limit", "expired":"rejected the OAuth grant",
+                                "rate":"rate limit reached", "bad-token":"starting page token",
+                                "bad-id":"invalid video ID", "too-many":"requested page size",
+                                "repeat":"repeated page token", "invalid-json":"not valid JSON",
+                                "unavailable":"HTTP 503 Service Unavailable", "oversize":"524288 bytes",
+                                "overflow":"output byte limit"}
+                    assert expected[mode] in result.get("error",""), (mode,node,result.get("error"))
                 pair.append((calls.copy(), json.loads(result.get("itemsJson") or "[]")))
             assert pair[0] == pair[1], mode
             print(mode, count, "requests per implementation", flush=True)
         calls.clear()
         if args.migration:
-            api.migration(call, [(NATIVE,native),(kind,account)], CONFIG, activation)
+            api.migration(call, [(NATIVE,native),(kind,account)], CONFIG, activation,
+                          expected_note="page size 2, maximum pages 2")
             assert not calls
             api.check_second_version(call,args.bundle,activation,flow_id)
+        def withdraw():
+            consent.activate(call, provider, [], hosts=HOSTS)
+        result = api.resume_snapshot(call, kind, dict(credential=account), [{}], before_resume=withdraw)
+        assert result["status"] == "failed" and not calls
         second = call("TeamService/CreateTenant", name="Second", slug="second")["tenantId"]
         call("TeamService/SwitchTenant", tenantId=second)
         assert not call("PluginService/ListPlugins").get("plugins")

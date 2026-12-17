@@ -9,6 +9,7 @@ name = "guest"
 crate-type = ["cdylib"]
 
 [dependencies]
+http = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"

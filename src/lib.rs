@@ -111,7 +111,12 @@ fn project(video: Video, remaining: &mut usize) -> Result<Value, String> {
 
 fn page(reply: host::HttpResponse) -> Result<Page, String> {
     if (200..300).contains(&reply.status) {
-        return serde_json::from_slice(&reply.body).map_err(|_| "invalid YouTube video page".into());
+        let body: Value = if reply.status == 204 && reply.body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&reply.body).map_err(|_| "response is not valid JSON")?
+        };
+        return serde_json::from_value(body).map_err(|_| "invalid YouTube video page".into());
     }
     let body: Value = serde_json::from_slice(&reply.body).unwrap_or_default();
     let quota = body["error"]["errors"]
@@ -133,7 +138,10 @@ fn page(reply: host::HttpResponse) -> Result<Page, String> {
         429=>"YouTube rate limit reached (HTTP 429); wait before retrying".into(),
         403 if quota=>"YouTube quota or rate limit reached (HTTP 403); check your Google Cloud project's quota before retrying".into(),
         n @ (401|403)=>format!("YouTube rejected the OAuth grant (HTTP {n}); check the read-only scope and authorize again"),
-        n=>format!("YouTube returned HTTP {n}"),
+        n=>match http::StatusCode::from_u16(n) {
+            Ok(status) => format!("YouTube returned HTTP {status}"),
+            Err(_) => format!("YouTube returned HTTP {n}"),
+        },
     })
 }
 fn valid(token: &str) -> bool {
@@ -166,10 +174,16 @@ fn liked(
         let reply = fetch(&host::HttpRequest {
             url: url.into(),
             method: "GET".into(),
-            headers: vec![],
+            headers: vec![("accept".into(), "application/json".into())],
             body: None,
             timeout_ms: 30000,
             max_response_bytes: REPLY,
+        })
+        .map_err(|message| match message.as_str() {
+            "plugin HTTP response exceeds requested limit" => {
+                format!("response exceeds {REPLY} bytes")
+            }
+            _ => message,
         })?;
         let data = page(reply)?;
         if data.items.len() > config.page_size {
