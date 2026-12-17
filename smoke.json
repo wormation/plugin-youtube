@@ -1,0 +1,54 @@
+{
+  "format": 1,
+  "variables": {},
+  "flows": [
+    {
+      "key": "cc9f36f8-927f-4de5-b7c1-a6d906f1747d",
+      "name": "YouTube · liked videos",
+      "credentials": [
+        {
+          "type": "plugin:ff1e0fb226c8bf798b182ac8415c34668a3bc2c45a243ef6808ba5a52d486481",
+          "name": "YouTube smoke account"
+        }
+      ],
+      "settings": {
+        "tags": [
+          "node-smoke-test"
+        ]
+      },
+      "definition": {
+        "edges": [
+          {
+            "from": "start",
+            "to": "read"
+          }
+        ],
+        "nodes": [
+          {
+            "id": "start",
+            "type": "trigger.start",
+            "position": {
+              "x": 0,
+              "y": 0
+            },
+            "config": {}
+          },
+          {
+            "id": "read",
+            "type": "tenantpkg.youtube.youtube.liked@0.1.0:09e5b33ab8d4c56b00136b8b70b359f3c3d97ec07a522af78cf19cf6a6cf3665",
+            "position": {
+              "x": 270,
+              "y": 0
+            },
+            "config": {
+              "operation": "listLiked",
+              "credential": "rustmation:credential:0",
+              "pageSize": 1,
+              "maxPages": 1
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
