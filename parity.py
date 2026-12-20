@@ -1,5 +1,6 @@
 """Replay YouTube requests through a disposable worker after real OAuth checks."""
 import argparse
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -14,6 +15,92 @@ NATIVE = "integration.youtube"
 HOSTS = ["accounts.google.com", "oauth2.googleapis.com", "youtube.googleapis.com"]
 CONFIG = dict(operation="listLiked", pageSize=2, maxPages=2, pageToken="{{ $json.cursor }}")
 INPUT = [{"cursor": "start+/="}]
+PREVIOUS_SHA = "157bbc6b7a457735814013c9bb8f0f3f3d49635f7fd7a33a29a6a6fe9bf45f40"
+
+
+def save_and_reopen(call, flow):
+    saved = call("FlowService/SaveFlow", flow=flow, expectedDraftVersion=flow["draftVersion"])["flow"]
+    reopened = call("FlowService/GetFlow", id=flow["id"])["flow"]
+    assert reopened["draftVersion"] == saved["draftVersion"]
+    return reopened
+
+
+def execute(call, flow, inputs):
+    run = call("RunService/StartRun", flowId=flow["id"], draft=flow, inputJson=json.dumps(inputs))["runId"]
+    call("RunService/WatchRun", runId=run)
+    state = call("RunService/GetRun", runId=run)["state"]["run"]
+    assert state["status"] == "succeeded", state.get("error")
+
+    def output(node):
+        data = call("RunService/GetNodeData", runId=run, nodeId=node, side="DATA_SIDE_OUTPUT")
+        assert "access-" not in json.dumps(data) and "sentinel" not in json.dumps(data)
+        return json.loads(data["itemsJson"])
+    return output
+
+
+def downstream(call, flow, kind, account, calls):
+    """Extend the imported smoke draft and follow each first page into its continuation."""
+    start, = [n["id"] for n in flow["nodes"] if n["type"] == "trigger.start"]
+    read, = [n["id"] for n in flow["nodes"] if n["type"] == kind]
+    output = dict(keepOnlySet=True, assignments=[
+        dict(name="first", value="{{ $json.videos[0].id }}"),
+        dict(name="cursor", value="{{ $json.nextPageToken }}"),
+        dict(name="source", value="{{ $('" + start + "').linked().source }}")])
+    continuation = dict(credential=account, pageSize=1, maxPages=1, pageToken="{{ $json.cursor }}")
+    flow["nodes"].extend([
+        dict(id="mapped", type="core.set", configJson=json.dumps(output)),
+        dict(id="next", type=kind, configJson=json.dumps(continuation))])
+    flow["edges"].extend([{"from": read, "to": "mapped"}, {"from": "mapped", "to": "next"}])
+    flow = save_and_reopen(call, flow)
+    for node in flow["nodes"]:
+        if node["type"] == kind:
+            assert json.loads(node["configJson"])["credential"] == account
+    inputs = [{"source": f"input-{i}"} for i in range(16)]
+    calls.clear()
+    data = execute(call, flow, inputs)
+    assert data(read) == [dict(videos=[dict(id=f"v{i}")], nextPageToken=f"next-{i}") for i in range(16)]
+    assert data("mapped") == [dict(first=f"v{i}", cursor=f"next-{i}", **item)
+                              for i, item in enumerate(inputs)]
+    assert data("next") == [dict(videos=[dict(id=f"next-{i}")], nextPageToken=None) for i in range(16)]
+    assert len(calls) == 32
+    print("Reopened smoke draft: 16 linked inputs and 16 continuations passed", flush=True)
+
+
+def check_upgrade(call, previous, kind, account, calls):
+    assert hashlib.sha256(previous.read_bytes()).hexdigest() == PREVIOUS_SHA
+    old = api.install(call, previous)
+    consent.activate(call, old, [old["credentialRequests"][0]["id"]], enabled=True, hosts=HOSTS)
+    consent.link(call, old, account, hosts=HOSTS)
+    source, = old["kinds"]
+    flow = call("FlowService/CreateFlow", name="YouTube upgrade")["flow"]
+    start, = flow["nodes"]
+    config = dict(CONFIG, credential=account)
+    flow.update(nodes=[start, dict(id="read", type=source, configJson=json.dumps(config))],
+                edges=[{"from": start["id"], "to": "read"}])
+    saved = save_and_reopen(call, flow)
+    pinned = call("VersionService/PublishFlow", flowId=flow["id"], expectedDraftVersion=saved["draftVersion"],
+                  expectedPublishedVersion=saved.get("publishedVersion", "0"))["flow"]
+    calls.clear()
+    original = execute(call, pinned, INPUT)("read")
+    requests = calls.copy()
+    assert len(requests) == 2 and len(original) == 1
+    selection = dict(nodeId="read", source=source, target=kind, configJson=json.dumps(config))
+    review = call("FlowService/ReviewPluginUpgrade", flow=pinned, selection=[selection])
+    assert review["diagnostics"][0]["status"] == "Ready", review["diagnostics"]
+    patch, = review["patch"]
+    draft = call("FlowService/GetFlow", id=flow["id"])["flow"]
+    step = next(n for n in draft["nodes"] if n["id"] == "read")
+    step.update(type=patch["target"], configJson=patch.get("configJson") or step["configJson"])
+    draft = save_and_reopen(call, draft)
+    step = next(n for n in draft["nodes"] if n["id"] == "read")
+    assert step["type"] == kind and json.loads(step["configJson"]) == config
+    assert draft["publishedVersion"] == pinned["publishedVersion"]
+    calls.clear()
+    assert execute(call, draft, INPUT)("read") == original
+    restored = call("VersionService/RestoreVersion", flowId=flow["id"], version=pinned["publishedVersion"],
+                    expectedDraftVersion=draft["draftVersion"])["flow"]
+    assert restored["nodes"] == pinned["nodes"] and calls == requests
+    print("Reviewed upgrade from 0.1.0, identical two-page result and rollback passed", flush=True)
 
 
 def check(args):
@@ -34,6 +121,15 @@ def check(args):
         assert query["myRating"] == ["like"] and query["part"] == ["snippet,contentDetails"]
         token = query.get("pageToken", [""])[0]
         n = len(calls)
+        if mode == "smoke":
+            assert query["maxResults"] == ["1"]
+            if token:
+                return 200, dict(items=[dict(id=token)])
+            return 200, dict(items=[dict(id=f"v{n-1}")], nextPageToken=f"next-{n-1}")
+        if mode == "mixed":
+            if token == "input-15":
+                return 401, {"error": {"message": "access-youtube"}}
+            return 200, dict(items=[dict(id=token)])
         if mode == "empty":
             return 200, {}
         if mode == "invalid-json":
@@ -76,13 +172,17 @@ def check(args):
         oauth.authorize(call, account, "youtube", AUTH, SCOPE)
         plugin = api.install(call, args.bundle, "wormation/plugin-youtube" if args.marketplace else None)
         kind, = plugin["kinds"]
+        data = json.loads(args.bundle.read_bytes())
+        digest = hashlib.sha256(base64.b64decode(data["component"])).hexdigest()
+        if args.bundle == Path("target/youtube.wormation-plugin"):
+            assert digest == hashlib.sha256(Path("plugin.wasm").read_bytes()).hexdigest()
+        assert kind == f"tenantpkg.youtube.youtube.liked@{data['manifest']['version']}:{digest}"
         target, = plugin["credentialRequests"]
         assert plugin["providerPin"] == provider["providerPin"] and SCOPE in target["strategy"]
         print(kind, target["id"], recipe["id"], hashlib.sha256(args.bundle.read_bytes()).hexdigest(), flush=True)
         consent.activate(call, plugin, [target["id"]], enabled=True, hosts=HOSTS)
         activation = dict(package="youtube", version=plugin["version"], installation=plugin["installation"],
                           enabled=True, hosts=HOSTS, approvedTypes=[target["id"]], acknowledgeUnsigned=True)
-        data = json.loads(args.bundle.read_bytes())
         data["manifest"]["id"] = "other-reader"
         data["manifest"].pop("signature", None)
         other = call("PluginService/UploadPlugin", manifestJson=json.dumps(data["manifest"]),
@@ -108,12 +208,38 @@ def check(args):
                 {"id":"read","type":kind,"position":{"x":270,"y":0},
                  "config":{"operation":"listLiked","credential":"rustmation:credential:0","pageSize":1,"maxPages":1}}
             ]}}]}
-        if args.marketplace:
-            assert json.loads(Path("smoke.json").read_text()) == smoke
+        if not args.export_smoke:
+            fixture = json.loads(Path("smoke.json").read_text())
+            if plugin["version"] == "0.1.0":
+                # The native replacement catalog still targets the 0.1.0 release.
+                assert hashlib.sha256(args.bundle.read_bytes()).hexdigest() == PREVIOUS_SHA
+                fixture["flows"][0]["definition"]["nodes"][1]["type"] = kind
+            assert fixture == smoke
         flow_id, = call("VersionService/ImportBundle",bundleJson=json.dumps(smoke))["flowIds"]
         saved = call("FlowService/GetFlow", id=flow_id)["flow"]
         node, = [n for n in saved["nodes"] if n["type"] == kind]
         assert json.loads(node["configJson"])["credential"] == account
+        mode = "smoke"
+        downstream(call, saved, kind, account, calls)
+        if args.previous:
+            mode = "pages"
+            check_upgrade(call, args.previous, kind, account, calls)
+        mode = "mixed"
+        inputs = [dict(cursor=f"input-{i}") for i in range(17)]
+        for collect in [False, True]:
+            calls.clear()
+            result = api.run(call, kind, dict(CONFIG, credential=account), inputs, collect=collect)
+            assert "access-" not in json.dumps(result) and "sentinel" not in json.dumps(result)
+            assert len(calls) == (17 if collect else 16)
+            if collect:
+                failure, = result["failures"]
+                assert failure["error"].startswith("item 15:") and "HTTP 401" in failure["error"]
+                assert json.loads(result["itemsJson"]) == [
+                    dict(videos=[dict(id=item["cursor"])], nextPageToken=None)
+                    for i, item in enumerate(inputs) if i != 15]
+            else:
+                assert result["status"] == "failed" and "HTTP 401" in result["error"]
+        print("Stop and collect at input 15 passed", flush=True)
         for mode, config, count, ok in [
             ("empty", {}, 1, True), ("pages", CONFIG, 2, True),
             ("cursor", dict(CONFIG, maxPages=1), 1, True), ("ten", {"maxPages":10}, 10, True),
@@ -141,13 +267,24 @@ def check(args):
                     assert expected[mode] in result.get("error",""), (mode,node,result.get("error"))
                 pair.append((calls.copy(), json.loads(result.get("itemsJson") or "[]")))
             assert pair[0] == pair[1], mode
+            if mode == "empty":
+                assert pair[1][1] == [{"videos": [], "nextPageToken": None}]
+            if mode in ["pages", "cursor"]:
+                videos = []
+                for i in range(1, count + 1):
+                    videos.extend([dict(id=f"v{i}", title="A", channelTitle="B", duration="PT3M"),
+                                   dict(id=f"other{i}")])
+                assert pair[1][1] == [dict(videos=videos, nextPageToken="next+/=" if count == 1 else None)]
+            if mode == "ten":
+                assert pair[1][1] == [dict(videos=[dict(id=f"v{n}_{i}") for n in range(1, 11)
+                                                   for i in range(50)], nextPageToken="10")]
             print(mode, count, "requests per implementation", flush=True)
         calls.clear()
         if args.migration:
             api.migration(call, [(NATIVE,native),(kind,account)], CONFIG, activation,
                           expected_note="page size 2, maximum pages 2")
             assert not calls
-            api.check_second_version(call,args.bundle,activation,flow_id)
+        api.check_second_version(call, args.bundle, activation, flow_id)
         def withdraw():
             consent.activate(call, provider, [], hosts=HOSTS)
         result = api.resume_snapshot(call, kind, dict(credential=account), [{}], before_resume=withdraw)
@@ -170,6 +307,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wormation", type=Path, default=Path("../../wormation"))
     parser.add_argument("--bundle", type=Path, default=Path("target/youtube.wormation-plugin"))
+    parser.add_argument("--previous", type=Path, help="published 0.1.0 bundle for upgrade and rollback")
     parser.add_argument("--provider", type=Path, default=Path("../credential-provider-google/target/release-0.1.0/google-0.1.0.wormation-plugin"))
     parser.add_argument("--marketplace", action="store_true")
     parser.add_argument("--migration", action="store_true")

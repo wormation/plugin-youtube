@@ -310,6 +310,69 @@ mod tests {
         );
     }
     #[test]
+    fn empty_page_is_one_result() {
+        let mut calls = 0;
+        let result = liked(&Config::parse("{}").unwrap(), String::new(), |req| {
+            calls += 1;
+            assert_eq!(req.max_response_bytes, 512 * 1024);
+            assert!(!req.url.contains("pageToken="));
+            Ok(reply(json!({"items":[]})))
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap(),
+            json!({"videos":[], "nextPageToken":null})
+        );
+    }
+
+    #[test]
+    fn two_pages_keep_order_duplicates_and_last_cursor() {
+        let config = Config::parse(r#"{"maxPages":2,"pageSize":2}"#).unwrap();
+        let mut calls = 0;
+        let result = liked(&config, "start".into(), |req| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert!(req.url.ends_with("&pageToken=start"));
+                    Ok(reply(
+                        json!({"items":[{"id":"b"},{"id":"a"}],"nextPageToken":"p2"}),
+                    ))
+                }
+                2 => {
+                    assert!(req.url.ends_with("&pageToken=p2"));
+                    Ok(reply(
+                        json!({"items":[{"id":"a"},{"id":"c"}],"nextPageToken":"p3"}),
+                    ))
+                }
+                _ => panic!("read past maxPages"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap(),
+            json!({"videos":[{"id":"b"},{"id":"a"},{"id":"a"},{"id":"c"}],"nextPageToken":"p3"})
+        );
+    }
+
+    #[test]
+    fn malformed_second_page_fails_the_whole_input() {
+        let config = Config::parse(r#"{"maxPages":10}"#).unwrap();
+        let mut calls = 0;
+        let result = liked(&config, String::new(), |_| {
+            calls += 1;
+            Ok(reply(if calls == 1 {
+                json!({"items":[{"id":"ok"}],"nextPageToken":"p2"})
+            } else {
+                json!({"items":[{"id":"bad","snippet":{"title":42}}],"nextPageToken":"p3"})
+            }))
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(result.unwrap_err(), "invalid YouTube video page");
+    }
+
+    #[test]
     fn native_size_includes_field_framing() {
         let video = || serde_json::from_value(json!({"id":"a","snippet":{"title":"ä"}})).unwrap();
         let mut remaining = 24;
