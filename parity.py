@@ -1,4 +1,4 @@
-"""Replay YouTube requests through a disposable worker after real OAuth checks."""
+"""Exercise installed youtube against the disposable loopback worker."""
 import argparse
 import base64
 import hashlib
@@ -11,7 +11,6 @@ ORIGIN = "https://youtube.googleapis.com"
 AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN = "https://oauth2.googleapis.com"
 SCOPE = "https://www.googleapis.com/auth/youtube.readonly"
-NATIVE = "integration.youtube"
 HOSTS = ["accounts.google.com", "oauth2.googleapis.com", "youtube.googleapis.com"]
 CONFIG = dict(operation="listLiked", pageSize=2, maxPages=2, pageToken="{{ $json.cursor }}")
 INPUT = [{"cursor": "start+/="}]
@@ -66,29 +65,41 @@ def downstream(call, flow, kind, account, calls):
     print("Reopened smoke draft: 16 linked inputs and 16 continuations passed", flush=True)
 
 
-def check_upgrade(call, previous, kind, account, calls):
+def seed_previous(call, previous, oauth, legacy_provider):
     assert hashlib.sha256(previous.read_bytes()).hexdigest() == PREVIOUS_SHA
+    provider = api.install(call, legacy_provider)
+    recipe, = [r for r in provider["credentialRequests"] if SCOPE in r["strategy"]]
+    consent.activate(call, provider, [recipe["id"]], hosts=HOSTS)
+    legacy = call("CredentialService/CreateCredential", type=recipe["id"], name="Legacy YouTube",
+                  fields=dict(client_id="fixture", client_secret="sentinel"))["credential"]["id"]
+    oauth.authorize(call, legacy, "youtube", AUTH, SCOPE)
     old = api.install(call, previous)
     consent.activate(call, old, [old["credentialRequests"][0]["id"]], enabled=True, hosts=HOSTS)
-    consent.link(call, old, account, hosts=HOSTS)
+    consent.link(call, old, legacy, hosts=HOSTS)
     source, = old["kinds"]
     flow = call("FlowService/CreateFlow", name="YouTube upgrade")["flow"]
     start, = flow["nodes"]
-    config = dict(CONFIG, credential=account)
+    config = dict(CONFIG, credential=legacy)
     flow.update(nodes=[start, dict(id="read", type=source, configJson=json.dumps(config))],
                 edges=[{"from": start["id"], "to": "read"}])
     saved = save_and_reopen(call, flow)
     pinned = call("VersionService/PublishFlow", flowId=flow["id"], expectedDraftVersion=saved["draftVersion"],
                   expectedPublishedVersion=saved.get("publishedVersion", "0"))["flow"]
+    return pinned, config, source
+
+
+def check_upgrade(call, previous, kind, account, calls):
+    pinned, config, source = previous
     calls.clear()
     original = execute(call, pinned, INPUT)("read")
     requests = calls.copy()
     assert len(requests) == 2 and len(original) == 1
+    config["credential"] = account
     selection = dict(nodeId="read", source=source, target=kind, configJson=json.dumps(config))
     review = call("FlowService/ReviewPluginUpgrade", flow=pinned, selection=[selection])
     assert review["diagnostics"][0]["status"] == "Ready", review["diagnostics"]
     patch, = review["patch"]
-    draft = call("FlowService/GetFlow", id=flow["id"])["flow"]
+    draft = call("FlowService/GetFlow", id=pinned["id"])["flow"]
     step = next(n for n in draft["nodes"] if n["id"] == "read")
     step.update(type=patch["target"], configJson=patch.get("configJson") or step["configJson"])
     draft = save_and_reopen(call, draft)
@@ -97,7 +108,7 @@ def check_upgrade(call, previous, kind, account, calls):
     assert draft["publishedVersion"] == pinned["publishedVersion"]
     calls.clear()
     assert execute(call, draft, INPUT)("read") == original
-    restored = call("VersionService/RestoreVersion", flowId=flow["id"], version=pinned["publishedVersion"],
+    restored = call("VersionService/RestoreVersion", flowId=pinned["id"], version=pinned["publishedVersion"],
                     expectedDraftVersion=draft["draftVersion"])["flow"]
     assert restored["nodes"] == pinned["nodes"] and calls == requests
     print("Reviewed upgrade from 0.1.0, identical two-page result and rollback passed", flush=True)
@@ -113,7 +124,7 @@ def check(args):
             return oauth.exchange(method, path, headers, raw)
         assert method == "GET" and not raw and headers["x-fixture-origin"] == ORIGIN
         assert headers["Accept"] == "application/json"
-        assert headers["Authorization"] in ["Bearer access-native", "Bearer access-youtube"]
+        assert headers["Authorization"] == "Bearer access-youtube"
         calls.append(path)
         url = urlsplit(path)
         assert url.path == "/youtube/v3/videos"
@@ -158,18 +169,10 @@ def check(args):
                                      contentDetails=dict(duration="PT3M")), dict(id=f"other{n}")],
                          nextPageToken="next+/=" if n == 1 else None)
 
-    with api.tenant(respond) as call:
-        native = call("CredentialService/CreateCredential", name="Native YouTube", type="oauth2AuthorizationCode",
-                      presetId="youtube", fields=dict(origin=ORIGIN, authorizationUrl=AUTH,
-                      tokenUrl=TOKEN+"/token", clientId="fixture", clientSecret="sentinel", scope=SCOPE))["credential"]["id"]
-        oauth.authorize(call, native, "native", AUTH, SCOPE)
-        assert api.native_resume(call, NATIVE, {"credential": native}, [{}]) == [{"videos": [], "nextPageToken": None}]
-        provider = api.install(call, args.provider, "wormation/credential-provider-google" if args.marketplace else None)
-        recipe, = [r for r in provider["credentialRequests"] if SCOPE in r["strategy"]]
-        consent.activate(call, provider, [recipe["id"]], hosts=HOSTS)
-        account = call("CredentialService/CreateCredential", type=recipe["id"], name="YouTube smoke account",
-                       fields=dict(client_id="fixture", client_secret="sentinel"))["credential"]["id"]
-        oauth.authorize(call, account, "youtube", AUTH, SCOPE)
+    with api.tenant(respond, upgrade=bool(args.previous)) as call:
+        if args.previous:
+            previous = seed_previous(call, args.previous, oauth, args.legacy_provider)
+            call.upgrade()
         plugin = api.install(call, args.bundle, "wormation/plugin-youtube" if args.marketplace else None)
         kind, = plugin["kinds"]
         data = json.loads(args.bundle.read_bytes())
@@ -178,30 +181,31 @@ def check(args):
             assert digest == hashlib.sha256(Path("plugin.wasm").read_bytes()).hexdigest()
         assert kind == f"tenantpkg.youtube.youtube.liked@{data['manifest']['version']}:{digest}"
         target, = plugin["credentialRequests"]
-        assert plugin["providerPin"] == provider["providerPin"] and SCOPE in target["strategy"]
-        print(kind, target["id"], recipe["id"], hashlib.sha256(args.bundle.read_bytes()).hexdigest(), flush=True)
+        assert not plugin.get("providerPin") and SCOPE in target["strategy"]
+        assert sorted(plugin["requestedHosts"]) == HOSTS
+        print(kind, target["id"], hashlib.sha256(args.bundle.read_bytes()).hexdigest(), flush=True)
         consent.activate(call, plugin, [target["id"]], enabled=True, hosts=HOSTS)
         activation = dict(package="youtube", version=plugin["version"], installation=plugin["installation"],
                           enabled=True, hosts=HOSTS, approvedTypes=[target["id"]], acknowledgeUnsigned=True)
+        account = call("CredentialService/CreateCredential", type=target["id"], name="YouTube smoke account",
+                       fields=dict(client_id="fixture", client_secret="sentinel"))["credential"]["id"]
+        oauth.authorize(call, account, "youtube", AUTH, SCOPE)
         data["manifest"]["id"] = "other-reader"
         data["manifest"].pop("signature", None)
         other = call("PluginService/UploadPlugin", manifestJson=json.dumps(data["manifest"]),
                      component=data["component"])["plugin"]
         consent.activate(call, other, [other["credentialRequests"][0]["id"]], enabled=True, hosts=HOSTS)
-        consent.link(call, other, account, hosts=HOSTS)
-        assert api.run(call, other["kinds"][0], dict(credential=account), [{}])["status"] == "succeeded"
         calls.clear()
         try:
-            result = api.run(call, kind, dict(credential=account), [{}])
+            result = api.run(call, other["kinds"][0], dict(credential=account), [{}])
         except RuntimeError as err:
             assert "credential" in str(err).lower()
         else:
             assert result["status"] == "failed"
         assert not calls
-        consent.link(call, plugin, account, hosts=HOSTS)
         smoke = {"format":1, "variables":{}, "flows":[{
             "key":"cc9f36f8-927f-4de5-b7c1-a6d906f1747d", "name":"YouTube · liked videos",
-            "credentials":[{"type":recipe["id"],"name":"YouTube smoke account"}],
+            "credentials":[{"type":target["id"],"name":"YouTube smoke account"}],
             "settings":{"tags":["node-smoke-test"]},
             "definition":{"edges":[{"from":"start","to":"read"}],"nodes":[
                 {"id":"start","type":"trigger.start","position":{"x":0,"y":0},"config":{}},
@@ -210,10 +214,6 @@ def check(args):
             ]}}]}
         if not args.export_smoke:
             fixture = json.loads(Path("smoke.json").read_text())
-            if plugin["version"] == "0.1.0":
-                # The native replacement catalog still targets the 0.1.0 release.
-                assert hashlib.sha256(args.bundle.read_bytes()).hexdigest() == PREVIOUS_SHA
-                fixture["flows"][0]["definition"]["nodes"][1]["type"] = kind
             assert fixture == smoke
         flow_id, = call("VersionService/ImportBundle",bundleJson=json.dumps(smoke))["flowIds"]
         saved = call("FlowService/GetFlow", id=flow_id)["flow"]
@@ -223,7 +223,7 @@ def check(args):
         downstream(call, saved, kind, account, calls)
         if args.previous:
             mode = "pages"
-            check_upgrade(call, args.previous, kind, account, calls)
+            check_upgrade(call, previous, kind, account, calls)
         mode = "mixed"
         inputs = [dict(cursor=f"input-{i}") for i in range(17)]
         for collect in [False, True]:
@@ -250,43 +250,36 @@ def check(args):
             ("limit", {}, 1, True), ("oversize", {}, 1, False),
             ("aggregate", {"maxPages":5}, 5, True), ("overflow", {"maxPages":5}, 5, False),
         ]:
-            pair = []
-            for node, who in [(NATIVE, native), (kind, account)]:
-                calls.clear()
-                result = api.run(call, node, dict(config, credential=who), INPUT)
-                assert "access-" not in json.dumps(result) and "sentinel" not in json.dumps(result)
-                assert len(calls) == count and result["status"] == ("succeeded" if ok else "failed"), (
-                    mode, node, len(calls), result.get("error"))
-                if not ok:
-                    expected = {"quota":"quota or rate limit", "expired":"rejected the OAuth grant",
-                                "rate":"rate limit reached", "bad-token":"starting page token",
-                                "bad-id":"invalid video ID", "too-many":"requested page size",
-                                "repeat":"repeated page token", "invalid-json":"not valid JSON",
-                                "unavailable":"HTTP 503 Service Unavailable", "oversize":"524288 bytes",
-                                "overflow":"output byte limit"}
-                    assert expected[mode] in result.get("error",""), (mode,node,result.get("error"))
-                pair.append((calls.copy(), json.loads(result.get("itemsJson") or "[]")))
-            assert pair[0] == pair[1], mode
+            calls.clear()
+            result = api.run(call, kind, dict(config, credential=account), INPUT)
+            assert "access-" not in json.dumps(result) and "sentinel" not in json.dumps(result)
+            assert len(calls) == count and result["status"] == ("succeeded" if ok else "failed"), (
+                mode, kind, len(calls), result.get("error"))
+            if not ok:
+                expected = {"quota":"quota or rate limit", "expired":"rejected the OAuth grant",
+                            "rate":"rate limit reached", "bad-token":"starting page token",
+                            "bad-id":"invalid video ID", "too-many":"requested page size",
+                            "repeat":"repeated page token", "invalid-json":"not valid JSON",
+                            "unavailable":"HTTP 503 Service Unavailable", "oversize":"524288 bytes",
+                            "overflow":"output byte limit"}
+                assert expected[mode] in result.get("error",""), (mode,kind,result.get("error"))
+            rows = json.loads(result.get("itemsJson") or "[]")
             if mode == "empty":
-                assert pair[1][1] == [{"videos": [], "nextPageToken": None}]
+                assert rows == [{"videos": [], "nextPageToken": None}]
             if mode in ["pages", "cursor"]:
                 videos = []
                 for i in range(1, count + 1):
                     videos.extend([dict(id=f"v{i}", title="A", channelTitle="B", duration="PT3M"),
                                    dict(id=f"other{i}")])
-                assert pair[1][1] == [dict(videos=videos, nextPageToken="next+/=" if count == 1 else None)]
+                assert rows == [dict(videos=videos, nextPageToken="next+/=" if count == 1 else None)]
             if mode == "ten":
-                assert pair[1][1] == [dict(videos=[dict(id=f"v{n}_{i}") for n in range(1, 11)
+                assert rows == [dict(videos=[dict(id=f"v{n}_{i}") for n in range(1, 11)
                                                    for i in range(50)], nextPageToken="10")]
-            print(mode, count, "requests per implementation", flush=True)
+            print(mode, count, "requests per run", flush=True)
         calls.clear()
-        if args.migration:
-            api.migration(call, [(NATIVE,native),(kind,account)], CONFIG, activation,
-                          expected_note="page size 2, maximum pages 2")
-            assert not calls
         api.check_second_version(call, args.bundle, activation, flow_id)
         def withdraw():
-            consent.activate(call, provider, [], hosts=HOSTS)
+            call("PluginService/SetPluginActivation", **dict(activation, approvedTypes=[]))
         result = api.resume_snapshot(call, kind, dict(credential=account), [{}], before_resume=withdraw)
         assert result["status"] == "failed" and not calls
         second = call("TeamService/CreateTenant", name="Second", slug="second")["tenantId"]
@@ -308,9 +301,8 @@ if __name__ == "__main__":
     parser.add_argument("--wormation", type=Path, default=Path("../../wormation"))
     parser.add_argument("--bundle", type=Path, default=Path("target/youtube.wormation-plugin"))
     parser.add_argument("--previous", type=Path, help="published 0.1.0 bundle for upgrade and rollback")
-    parser.add_argument("--provider", type=Path, default=Path("../credential-provider-google/target/release-0.1.0/google-0.1.0.wormation-plugin"))
+    parser.add_argument("--legacy-provider", type=Path, default=Path("../credential-provider-google/google.wormation-plugin"))
     parser.add_argument("--marketplace", action="store_true")
-    parser.add_argument("--migration", action="store_true")
     parser.add_argument("--export-smoke",type=Path)
     args = parser.parse_args()
     sys.path.insert(0, str(args.wormation.resolve() / "crates/plugin-host/fixtures"))

@@ -206,7 +206,7 @@ fn liked(
 impl api::exports::wormation::node::node::Guest for YouTube {
     fn descriptors() -> Vec<Descriptor> {
         vec![Descriptor{kind:KIND.into(),display_name:"YouTube".into(),category:"Integrations".into(),description:"List videos liked by the authorized YouTube user.".into(),
-        icon:"video".into(),inputs:vec!["main".into()],outputs:vec!["main".into()],dynamic_outputs:false,automatic_retry:true,
+        icon:"plugin:youtube".into(),inputs:vec!["main".into()],outputs:vec!["main".into()],dynamic_outputs:false,automatic_retry:true,
         requires:vec![Capability::Batch,Capability::Http,Capability::Expressions],
         config_schema:json!({"pagedReads":true,"fields":[
             {"name":"operation","label":"Operation","type":"select","default":"listLiked","options":[{"value":"listLiked","label":"List Liked Videos"}],"runtimeExpression":false},

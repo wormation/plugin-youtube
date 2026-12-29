@@ -1,17 +1,16 @@
-# YouTube for Wormation
+# <img src="icons/youtube.svg" width="36" height="36" alt=""> YouTube for Wormation
 
-Use Wormation v0.32.0 or later with protocol 0.3 activated. Verify the SHA-256
-digest of each Marketplace download against its GitHub release. First install
-[Google credentials v0.1.0](https://github.com/wormation/credential-provider-google/releases/tag/v0.1.0).
+Use a server and workers supporting plugin-owned OAuth with protocol 0.3
+activated. Verify the package digest and install YouTube 0.2.0.
 Enable YouTube Data API v3 and register the Wormation redirect URI with the
 Google Cloud web application. Approve the YouTube liked videos type and
 `accounts.google.com`, `oauth2.googleapis.com` and `youtube.googleapis.com`.
-Create and authorize the account for the intended channel. It needs only
+Enable the plugin. Create a credential and select **Use OAuth app** for a
+Google client registered under **Admin settings → OAuth apps**, or enter
+the client ID and secret. Authorize the intended channel. It needs only
 `https://www.googleapis.com/auth/youtube.readonly`.
 
-Install this consumer, approve the same hosts and type, and link the account
-under **Manage capabilities → Reuse existing credentials** for this version.
-Import `smoke.json`, select the linked credential and start with one item.
+Import `smoke.json`, select the credential and start with one item.
 The guest receives neither tokens nor the client secret.
 
 ## Results and pagination
@@ -34,14 +33,13 @@ pages, 512 KiB per reply and 2 MiB of projected metadata per input. Keep workloa
 the host's 1,024-request or total output budget on the native version.
 Reauthorize expired consent and check Google Cloud quota before retrying.
 
-## Upgrade from 0.1.0
+## Upgrade from 0.1.x
 
-Version 0.1.1 uses SDK 0.3.0 with the same `guest-v3` protocol, retry policy,
-Google provider pin, read-only scope and result shape. Existing expressions
-and downstream counts stay the same. Approve and enable 0.1.1 separately,
-link the account to that version and review the upgrade in a draft. Reopen
+Version 0.2.0 keeps the read-only scope and result shape. Approve and
+enable it separately, authorize a new YouTube credential and select it
+when reviewing the upgrade in a draft. Reopen
 the draft, check the selected channel, empty results and continuation, then
-publish after approval. Keep 0.1.0, the provider, credentials and grants for
+publish after approval. Keep 0.1.x, the provider, credentials and grants for
 pinned flows and queued runs. To roll back, restore the previous revision
 and republish it without replaying downstream actions.
 
@@ -56,9 +54,9 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 sh build.sh
 wasm-tools component wit plugin.wasm
-wormation-server plugin pack --manifest manifest.toml --provider-manifest provider.toml \
+wormation-server plugin pack --manifest manifest.toml \
   --component plugin.wasm --output target/youtube.wormation-plugin
-python3 -B parity.py --provider PATH_TO_GOOGLE_BUNDLE
+python3 -B parity.py
 ```
 
 Expect `wormation:node/node@0.3.0`. The disposable worker routes token
@@ -67,7 +65,8 @@ to verify the reviewed draft upgrade and rollback against the published
 [0.1.0 bundle](https://github.com/wormation/plugin-youtube/releases/tag/v0.1.0).
 Use `--export-smoke smoke.json` when preparing a new pin, then rerun without
 that flag to check the committed flow. For Marketplace verification use
-`--bundle PATH --marketplace`. Only use `--migration` with the original
-0.1.0 bundle matching the native replacement catalog.
+`--bundle PATH --marketplace`. For upgrade tests, supply the former Google
+0.1.0 provider with `--legacy-provider PATH` and set `WORMATION_PREVIOUS_SERVER`
+to a pre-retirement server binary to seed the disposable tenant.
 
 Releases use the [Wormation release action](https://github.com/wormation/plugin-release-action) on version tags matching the package manifest.
