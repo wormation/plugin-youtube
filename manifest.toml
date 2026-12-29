@@ -1,6 +1,6 @@
 id = "youtube"
-version = "0.2.0"
-kinds = ["youtube.liked"]
+version = "0.3.0"
+kinds = ["youtube.liked", "youtube.manage", "youtube.upload"]
 icon = "plugin:youtube"
 protocol = "0.3.0"
 hosts = ["accounts.google.com", "oauth2.googleapis.com", "youtube.googleapis.com"]
@@ -10,20 +10,29 @@ youtube = "icons/youtube.svg"
 
 [execution."youtube.liked"]
 automatic_retry = true
-requires = ["expressions", "batch", "http", "paged-reads"]
+requires = ["expressions", "batch", "http", "paged-reads", "dependent-choices", "choices:videoId", "choices:playlistId", "choices:channelId"]
+
+[execution."youtube.manage"]
+automatic_retry = false
+requires = ["expressions", "http", "dependent-choices", "choices:videoId", "choices:playlistId"]
+
+[execution."youtube.upload"]
+automatic_retry = false
+requires = ["expressions", "binary-upload"]
 
 [[credential_bindings]]
 type = "youtube"
-kinds = ["youtube.liked"]
+kinds = ["youtube.liked", "youtube.manage", "youtube.upload"]
 required = true
 
 [[credential_types]]
 id = "youtube"
-label = "Google · YouTube liked videos"
+label = "YouTube"
 origin = "https://youtube.googleapis.com"
 fields = [
-  { name = "client_id", label = "Client ID", secret = false },
-  { name = "client_secret", label = "Client secret", secret = true },
+  { name = "access", label = "Access", secret = false, default = "read", options = [{value = "read", label = "Read only"}, {value = "edit", label = "Read, edit and upload"}, {value = "upload", label = "Upload only"}], description = "Choose the least access you need. Editing includes rating and deletion. Changing access requires a new connection and consent." },
+  { name = "client_id", label = "Client ID", secret = false, description = "Google Cloud web application with YouTube Data API v3 enabled." },
+  { name = "client_secret", label = "Client secret", secret = true, description = "From the same Google Cloud web application." },
 ]
 [credential_types.auth]
 kind = "oauth2_authorization_code"
@@ -32,5 +41,42 @@ client_secret = "client_secret"
 authorization_url = "https://accounts.google.com/o/oauth2/v2/auth"
 token_url = "https://oauth2.googleapis.com/token"
 offline = true
+lookup = { path = "/youtube/v3/search", access = ["read", "edit"] }
+
+[[credential_types.auth.permissions]]
+value = "read"
 scope = "https://www.googleapis.com/auth/youtube.readonly"
-routes = [{ method = "GET", path = "/youtube/v3/videos" }]
+routes = [
+  { method = "GET", path = "/youtube/v3/videos" },
+  { method = "GET", path = "/youtube/v3/search" },
+  { method = "GET", path = "/youtube/v3/playlists" },
+  { method = "GET", path = "/youtube/v3/playlistItems" },
+  { method = "GET", path = "/youtube/v3/videoCategories" },
+  { method = "GET", path = "/youtube/v3/channels" },
+]
+
+[[credential_types.auth.permissions]]
+value = "edit"
+scope = "https://www.googleapis.com/auth/youtube.force-ssl"
+routes = [
+  { method = "GET", path = "/youtube/v3/videos" },
+  { method = "GET", path = "/youtube/v3/search" },
+  { method = "GET", path = "/youtube/v3/playlists" },
+  { method = "GET", path = "/youtube/v3/playlistItems" },
+  { method = "GET", path = "/youtube/v3/videoCategories" },
+  { method = "GET", path = "/youtube/v3/channels" },
+  { method = "POST", path = "/youtube/v3/playlists" },
+  { method = "PUT", path = "/youtube/v3/playlists" },
+  { method = "DELETE", path = "/youtube/v3/playlists" },
+  { method = "POST", path = "/youtube/v3/playlistItems" },
+  { method = "DELETE", path = "/youtube/v3/playlistItems" },
+  { method = "POST", path = "/youtube/v3/videos/rate" },
+  { method = "PUT", path = "/youtube/v3/videos" },
+  { method = "DELETE", path = "/youtube/v3/videos" },
+  { method = "POST", path = "/upload/youtube/v3/videos" },
+]
+
+[[credential_types.auth.permissions]]
+value = "upload"
+scope = "https://www.googleapis.com/auth/youtube.upload"
+routes = [{ method = "POST", path = "/upload/youtube/v3/videos" }]

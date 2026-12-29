@@ -1,22 +1,100 @@
 # <img src="icons/youtube.svg" width="36" height="36" alt=""> YouTube for Wormation
 
-Use a server and workers supporting plugin-owned OAuth with protocol 0.3
-activated. Verify the package digest and install YouTube 0.2.0.
-Enable YouTube Data API v3 and register the Wormation redirect URI with the
-Google Cloud web application. Approve the YouTube liked videos type and
-`accounts.google.com`, `oauth2.googleapis.com` and `youtube.googleapis.com`.
-Enable the plugin. Create a credential and select **Use OAuth app** for a
-Google client registered under **Admin settings → OAuth apps**, or enter
-the client ID and secret. Authorize the intended channel. It needs only
-`https://www.googleapis.com/auth/youtube.readonly`.
+Use **YouTube** to read data, **YouTube · Manage** to make changes and
+**YouTube · Upload a video** to send small files. The three nodes share
+one YouTube connection type. Each account has its own Google consent.
 
-Import `smoke.json`, select the credential and start with one item.
-The guest receives neither tokens nor the client secret.
+## Connect
 
-## Results and pagination
+1. Use Wormation 0.78.0 or later on the server, workers and Admin UI with
+   protocol 0.3.0 active. Verify the bundle checksum and install version
+   0.3.0. Approve the YouTube credential and three HTTPS hosts:
+   `accounts.google.com` for consent, `oauth2.googleapis.com` for token
+   exchange and refresh, `youtube.googleapis.com` for API calls, searches
+   and uploads. The plugin works independently of the retired Google provider.
+2. Approve the optional search and upload operations below as needed.
+   Enable the plugin. In Google Cloud, enable **YouTube Data API v3**,
+   configure a web application and register the exact redirect URI shown by
+   Wormation. If the consent screen is in testing mode, add your test user.
+3. Create a YouTube connection. Select **Use OAuth app** for a Google client
+   registered under **Admin settings → OAuth apps**, or enter its client ID
+   and secret in Credentials. Choose access, connect and select the intended
+   channel. With read or edit access, run **Get a channel** with Channel
+   blank to check the identity.
 
-`youtube.liked` returns one item per input, combining all requested pages in
-order. For example, two videos and a continuation token produce:
+| Access | Google scope (after `https://www.googleapis.com/auth/`) | Allowed requests |
+|---|---|---|
+| Read only (default) | `youtube.readonly` | GET videos, channels, search, playlists, playlist items and video categories |
+| Read, edit and upload | `youtube.force-ssl` | Reads, playlist creation and editing, rating, updates, deletion and uploads |
+| Upload only | `youtube.upload` | POST to `/upload/youtube/v3/videos` only |
+
+Use a new connection to change access. The worker applies the credential;
+the guest receives neither tokens nor client secrets.
+
+## Operations
+
+Select **Resource**, then **Operation**. Management actions have no default
+selection. Each input runs independently in input order.
+
+| Resource | YouTube | YouTube · Manage |
+|---|---|---|
+| Video | List liked videos, Get a video, Get many videos | Rate, Update, Delete |
+| Playlist | Get a playlist, Get many playlists | Create, Update, Delete |
+| Playlist item | Get a playlist item, Get many playlist items | Add, Delete |
+| Video category | Get many video categories | |
+| Channel | Get a channel, Get many channels | |
+
+- **Video and channel discovery:** Choose Most popular by region, Search
+  public videos or My videos. The two searches and **Get many channels**
+  use `search.list`. They return a string `id` and `snippet`. Map
+  `{{ $json.id }}` into a Get operation for full details and statistics.
+  Leave Channel empty on **Get many playlists** for your playlists.
+- **Pickers:** Approve `choices:videoId` and `choices:playlistId` separately
+  on each node that needs them, and `choices:channelId` on the read node.
+  Each explicit search or next page calls `GET /youtube/v3/search` with the
+  selected connection and a fixed resource type. Choose by title and check
+  the channel. Searches use quota and may omit private or unlisted content.
+  You can always type a single ID or map it from a previous step.
+- **Playlist items:** To add a video, choose a playlist and video. Leave
+  Position blank to append, or enter a zero-based position for a manually
+  ordered playlist. Get or remove an entry by selecting the pair. If it
+  occurs twice, select **Exact playlist item ID** and map `{{ $json.id }}`
+  from the Add or Get many playlist items result. The video's own ID is
+  `{{ $json.snippet.resourceId.videoId }}`. Removing an entry leaves the
+  video intact.
+- **Updates:** The node reads the current resource, merges the supplied
+  title, description, visibility or video category, and sends only the
+  affected parts. Blank text preserves the current value. Use **Clear
+  description** to remove it. Avoid editing the same resource concurrently.
+  Change a scheduled video's visibility in YouTube Studio.
+- **Ratings and deletion:** Choose Like, Dislike or Remove rating. Each
+  delete operation requires **Confirm deletion** and applies to every
+  incoming item. Deleting a video is permanent. A successful bodyless
+  response produces `{"id":"…","rating":"like"}` or `{"id":"…","deleted":true}`.
+  Creates and updates return the YouTube resource.
+
+### Upload a video
+
+Approve `binary-upload` on `youtube.upload` and choose an upload-capable
+connection. Supply the output of a file step such as HTTP Request with
+**Response format → Binary**. Keep `{{ $json.binary.id }}` for the current
+item, specify the matching media type (default `video/mp4`) and a title.
+The worker streams the file and JSON metadata as `multipart/related`.
+The limit is **5,000,000 bytes per file** and 64 KiB per upload response.
+Larger files and resumable uploads are unsupported.
+
+New videos and playlists start private. Uploads default to People & Blogs
+and subscriber notifications off. Use **Get many video categories** with
+your country code and choose an entry with `snippet.assignable: true`.
+You can map a numeric ID through **Enter or map an ID**. An upload receipt
+includes the video ID. Check processing status in YouTube Studio.
+
+## Example and pagination
+
+Import [smoke.json](smoke.json), select the authorized account, save and run
+with one input. It requests one liked video and makes no changes. The
+original `youtube.liked` operation (`listLiked`) combines requested pages
+in order. Increasing Page size to two can produce:
 
 ```json
 {"videos":[{"id":"a","title":"First"},{"id":"b"}],"nextPageToken":"p2"}
@@ -24,24 +102,42 @@ order. For example, two videos and a continuation token produce:
 
 In Edit Fields, `{{ $json.videos[0].id }}` reads `a`. An empty result still
 sends one item, `{"videos":[],"nextPageToken":null}`. Check for videos before
-reading the first ID. Use Split Out on `videos` to run a step for each video.
+reading the first ID. Enable **One item per video** to send each video
+directly. Other paged lists return individual items by default. Turn off
+**One item per result** to receive `{"items":[…],"nextPageToken":"…"}`.
+An empty individual list emits no rows. Categories come in one response.
 When `{{ $json.nextPageToken }}` is nonempty, pass it as the next Starting
 page token. Stop on `null` to avoid starting again.
 
-Each page contains up to 50 videos; the default is one page. Limits are ten
-pages, 512 KiB per reply and 2 MiB of projected metadata per input. Keep workloads exceeding
-the host's 1,024-request or total output budget on the native version.
-Reauthorize expired consent and check Google Cloud quota before retrying.
+Reads default to one page of up to 50 entries. Limits: ten pages, 512 KiB
+per API reply, 2 MiB of list metadata per input and 1,024 requests per
+execution. Updates and removal by playlist/video pair use two requests
+each, so split these into groups of eight inputs. Other changes and
+uploads accept up to 16 inputs. Worker deadlines and output limits apply.
 
-## Upgrade from 0.1.x
+## Troubleshooting
 
-Version 0.2.0 keeps the read-only scope and result shape. Approve and
-enable it separately, authorize a new YouTube credential and select it
-when reviewing the upgrade in a draft. Reopen
-the draft, check the selected channel, empty results and continuation, then
-publish after approval. Keep 0.1.x, the provider, credentials and grants for
-pinned flows and queued runs. To roll back, restore the previous revision
-and republish it without replaying downstream actions.
+| Symptom | Action |
+|---|---|
+| Cannot sign in or HTTP 401 | Check the redirect URI, test user and channel. Reconnect after revoked or expired consent. |
+| HTTP 403, API disabled | Enable YouTube Data API v3 in the OAuth client's project. |
+| Permission denied | Check the selected access, channel ownership, tenant grants and whether the playlist allows edits. An upload-only account cannot read or search. |
+| Empty search or missing ID | Check content visibility and ID type. Map private content from an authenticated list. A playlist item ID identifies one occurrence. |
+| Invalid cursor or HTTP 400 | Clear the token when changing filters. Check country code, assignable category and metadata limits. |
+| Quota error or HTTP 429 | Check the project's YouTube quota and wait for reset. Narrow searches and request fewer pages. |
+| Timeout, HTTP 5xx or missing receipt | Check service availability and inspect the channel before trying again. A write may have succeeded. Neither write node retries automatically. |
+| Upload stays private | Check the Google project's [YouTube audit restrictions](https://developers.google.com/youtube/v3/docs/videos/insert). |
+
+## Upgrade and rollback
+
+Install and approve this version separately. Create a new read-only
+connection and choose it during the reviewed draft upgrade. Existing
+`listLiked` settings, defaults, projections and cursors work
+unchanged. Reopen the draft, check the channel and downstream mappings
+before publishing. Retain the prior installation, credentials and grants
+for pinned flows and queued runs. For legacy provider installations, keep
+the existing provider available. Restore a previous revision to roll back.
+Avoid replaying downstream writes.
 
 ## Verification
 
@@ -53,20 +149,29 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 sh build.sh
-wasm-tools component wit plugin.wasm
-wormation-server plugin pack --manifest manifest.toml \
+python3 -B check.py
+../../wormation/target/debug/wormation-server plugin pack --manifest manifest.toml \
   --component plugin.wasm --output target/youtube.wormation-plugin
-python3 -B parity.py
+python3 -B parity.py --export-smoke target/local-smoke.json
 ```
 
 Expect `wormation:node/node@0.3.0`. The disposable worker routes token
-exchange and YouTube requests to loopback. Add `--previous PATH_TO_0.1.0_BUNDLE`
-to verify the reviewed draft upgrade and rollback against the published
-[0.1.0 bundle](https://github.com/wormation/plugin-youtube/releases/tag/v0.1.0).
-Use `--export-smoke smoke.json` when preparing a new pin, then rerun without
-that flag to check the committed flow. For Marketplace verification use
-`--bundle PATH --marketplace`. For upgrade tests, supply the former Google
-0.1.0 provider with `--legacy-provider PATH` and set `WORMATION_PREVIOUS_SERVER`
-to a pre-retirement server binary to seed the disposable tenant.
+exchange and API calls to loopback. Add `--previous PATH` for a standalone
+predecessor. Only the historical 0.1.0 fixture also needs `--legacy-provider
+PATH` and `WORMATION_PREVIOUS_SERVER` to seed a pre-retirement tenant.
+The checked-in example pins the Linux release component and credential.
+Local builds can differ. `--export-smoke target/local-smoke.json` writes a
+local copy without changing the shipped example. For a release, download
+the `youtube-candidate` CI artifact, then verify the exact file:
+
+```sh
+python3 -B check.py --bundle path/to/bundle.wormation-plugin
+python3 -B parity.py --bundle path/to/bundle.wormation-plugin --previous path/to/previous.wormation-plugin
+```
+
+If the pin changed, regenerate it with `parity.py --bundle PATH --export-smoke
+smoke.json` and repeat both checks before tagging. `--marketplace` checks
+the published digest. Live verification requires a dedicated test channel
+on stock Wormation and a separate catalog review.
 
 Releases use the [Wormation release action](https://github.com/wormation/plugin-release-action) on version tags matching the package manifest.

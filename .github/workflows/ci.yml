@@ -13,20 +13,6 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked
-      - name: Check standalone OAuth credential
-        shell: python
-        run: |
-          import tomllib
-          from pathlib import Path
-
-          manifest = tomllib.loads(Path("manifest.toml").read_text())
-          assert "requires_provider" not in manifest and not Path("provider.toml").exists()
-          account, = manifest["credential_types"]
-          binding, = manifest["credential_bindings"]
-          assert account["id"] == binding["type"] == "youtube" and binding["required"]
-          assert account["auth"]["kind"] == "oauth2_authorization_code"
-          assert set(manifest["hosts"]) == {"accounts.google.com", "oauth2.googleapis.com",
-                                            account["origin"].removeprefix("https://")}
       - id: build
         uses: wormation/plugin-release-action@27380dc8b9c828b758380b9efeb2ce707b4b221e # v1.22.0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -34,3 +20,7 @@ jobs:
           name: youtube-candidate
           path: ${{ steps.build.outputs.bundle-path }}
           if-no-files-found: error
+      - name: Verify the packed access policy and example
+        env:
+          BUNDLE: ${{ steps.build.outputs.bundle-path }}
+        run: python3 check.py --bundle "$BUNDLE"

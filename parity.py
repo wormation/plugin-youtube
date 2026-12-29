@@ -7,6 +7,8 @@ from pathlib import Path
 import sys
 from urllib.parse import parse_qs, urlsplit
 
+import actions_test
+
 ORIGIN = "https://youtube.googleapis.com"
 AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN = "https://oauth2.googleapis.com"
@@ -66,17 +68,25 @@ def downstream(call, flow, kind, account, calls):
 
 
 def seed_previous(call, previous, oauth, legacy_provider):
-    assert hashlib.sha256(previous.read_bytes()).hexdigest() == PREVIOUS_SHA
-    provider = api.install(call, legacy_provider)
-    recipe, = [r for r in provider["credentialRequests"] if SCOPE in r["strategy"]]
-    consent.activate(call, provider, [recipe["id"]], hosts=HOSTS)
+    shared = uses_provider(previous)
+    if shared:
+        assert hashlib.sha256(previous.read_bytes()).hexdigest() == PREVIOUS_SHA
+        provider = api.install(call, legacy_provider)
+        recipe, = [r for r in provider["credentialRequests"] if SCOPE in r["strategy"]]
+        consent.activate(call, provider, [recipe["id"]], hosts=HOSTS)
+    else:
+        old = api.install(call, previous)
+        assert old["package"] == "youtube" and sorted(old["requestedHosts"]) == HOSTS
+        recipe, = old["credentialRequests"]
+        consent.activate(call, old, [recipe["id"]], enabled=True, hosts=HOSTS)
     legacy = call("CredentialService/CreateCredential", type=recipe["id"], name="Legacy YouTube",
                   fields=dict(client_id="fixture", client_secret="sentinel"))["credential"]["id"]
     oauth.authorize(call, legacy, "youtube", AUTH, SCOPE)
-    old = api.install(call, previous)
-    consent.activate(call, old, [old["credentialRequests"][0]["id"]], enabled=True, hosts=HOSTS)
-    consent.link(call, old, legacy, hosts=HOSTS)
-    source, = old["kinds"]
+    if shared:
+        old = api.install(call, previous)
+        consent.activate(call, old, [old["credentialRequests"][0]["id"]], enabled=True, hosts=HOSTS)
+        consent.link(call, old, legacy, hosts=HOSTS)
+    source, = [k for k in old["kinds"] if ".youtube.liked@" in k]
     flow = call("FlowService/CreateFlow", name="YouTube upgrade")["flow"]
     start, = flow["nodes"]
     config = dict(CONFIG, credential=legacy)
@@ -85,15 +95,19 @@ def seed_previous(call, previous, oauth, legacy_provider):
     saved = save_and_reopen(call, flow)
     pinned = call("VersionService/PublishFlow", flowId=flow["id"], expectedDraftVersion=saved["draftVersion"],
                   expectedPublishedVersion=saved.get("publishedVersion", "0"))["flow"]
-    return pinned, config, source
+    return pinned, config, source, execute(call, pinned, INPUT)("read")
+
+
+def uses_provider(bundle):
+    return bool(json.loads(bundle.read_bytes())["manifest"].get("requires_provider"))
 
 
 def check_upgrade(call, previous, kind, account, calls):
-    pinned, config, source = previous
+    pinned, config, source, before = previous
     calls.clear()
     original = execute(call, pinned, INPUT)("read")
     requests = calls.copy()
-    assert len(requests) == 2 and len(original) == 1
+    assert len(requests) == 2 and len(original) == 1 and before == original
     config["credential"] = account
     selection = dict(nodeId="read", source=source, target=kind, configJson=json.dumps(config))
     review = call("FlowService/ReviewPluginUpgrade", flow=pinned, selection=[selection])
@@ -110,18 +124,24 @@ def check_upgrade(call, previous, kind, account, calls):
     assert execute(call, draft, INPUT)("read") == original
     restored = call("VersionService/RestoreVersion", flowId=pinned["id"], version=pinned["publishedVersion"],
                     expectedDraftVersion=draft["draftVersion"])["flow"]
-    assert restored["nodes"] == pinned["nodes"] and calls == requests
-    print("Reviewed upgrade from 0.1.0, identical two-page result and rollback passed", flush=True)
+    assert restored["nodes"] == pinned["nodes"]
+    assert calls == requests, (calls, requests)
+    calls.clear()
+    assert execute(call, restored, INPUT)("read") == before and calls == requests
+    print("Reviewed upgrade from", source, "identical two-page result and rollback passed", flush=True)
 
 
 def check(args):
     oauth = consent.OAuth(TOKEN)
+    actions = actions_test.Actions()
     calls = []
     mode = "empty"
 
     def respond(method, path, headers, raw):
         if path == "/token":
             return oauth.exchange(method, path, headers, raw)
+        if mode == "actions":
+            return actions.respond(method, path, headers, raw)
         assert method == "GET" and not raw and headers["x-fixture-origin"] == ORIGIN
         assert headers["Accept"] == "application/json"
         assert headers["Authorization"] == "Bearer access-youtube"
@@ -169,12 +189,15 @@ def check(args):
                                      contentDetails=dict(duration="PT3M")), dict(id=f"other{n}")],
                          nextPageToken="next+/=" if n == 1 else None)
 
-    with api.tenant(respond, upgrade=bool(args.previous)) as call:
+    upgrade = bool(args.previous and uses_provider(args.previous))
+    with api.tenant(respond, upgrade=upgrade) as call:
         if args.previous:
+            mode = "pages"
             previous = seed_previous(call, args.previous, oauth, args.legacy_provider)
-            call.upgrade()
+            if upgrade:
+                call.upgrade()
         plugin = api.install(call, args.bundle, "wormation/plugin-youtube" if args.marketplace else None)
-        kind, = plugin["kinds"]
+        kind, = [k for k in plugin["kinds"] if ".youtube.liked@" in k]
         data = json.loads(args.bundle.read_bytes())
         digest = hashlib.sha256(base64.b64decode(data["component"])).hexdigest()
         if args.bundle == Path("target/youtube.wormation-plugin"):
@@ -197,7 +220,8 @@ def check(args):
         consent.activate(call, other, [other["credentialRequests"][0]["id"]], enabled=True, hosts=HOSTS)
         calls.clear()
         try:
-            result = api.run(call, other["kinds"][0], dict(credential=account), [{}])
+            foreign, = [k for k in other["kinds"] if ".youtube.liked@" in k]
+            result = api.run(call, foreign, dict(credential=account), [{}])
         except RuntimeError as err:
             assert "credential" in str(err).lower()
         else:
@@ -224,6 +248,8 @@ def check(args):
         if args.previous:
             mode = "pages"
             check_upgrade(call, previous, kind, account, calls)
+        mode = "actions"
+        actions.check(api, call, plugin, activation, oauth, account, flow_id)
         mode = "mixed"
         inputs = [dict(cursor=f"input-{i}") for i in range(17)]
         for collect in [False, True]:
@@ -300,7 +326,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wormation", type=Path, default=Path("../../wormation"))
     parser.add_argument("--bundle", type=Path, default=Path("target/youtube.wormation-plugin"))
-    parser.add_argument("--previous", type=Path, help="published 0.1.0 bundle for upgrade and rollback")
+    parser.add_argument("--previous", type=Path, help="prior standalone bundle or legacy 0.1.0 for upgrade and rollback")
     parser.add_argument("--legacy-provider", type=Path, default=Path("../credential-provider-google/google.wormation-plugin"))
     parser.add_argument("--marketplace", action="store_true")
     parser.add_argument("--export-smoke",type=Path)
