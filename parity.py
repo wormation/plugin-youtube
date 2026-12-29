@@ -40,18 +40,29 @@ def execute(call, flow, inputs):
 
 
 def downstream(call, flow, kind, account, calls):
-    """Extend the imported smoke draft and follow each first page into its continuation."""
+    """Run the example, then use combined pages to drive a per-video continuation."""
     start, = [n["id"] for n in flow["nodes"] if n["type"] == "trigger.start"]
-    read, = [n["id"] for n in flow["nodes"] if n["type"] == kind]
+    reader, = [n for n in flow["nodes"] if n["type"] == kind]
+    read = reader["id"]
+    calls.clear()
+    assert execute(call, flow, [{}])(read) == [dict(id="v0"), dict(id="other0")]
+    assert len(calls) == 1
+
+    reader["configJson"] = json.dumps(dict(json.loads(reader["configJson"]), splitLiked=False))
     output = dict(keepOnlySet=True, assignments=[
         dict(name="first", value="{{ $json.videos[0].id }}"),
         dict(name="cursor", value="{{ $json.nextPageToken }}"),
         dict(name="source", value="{{ $('" + start + "').linked().source }}")])
-    continuation = dict(credential=account, pageSize=1, maxPages=1, pageToken="{{ $json.cursor }}")
+    continuation = dict(credential=account, pageSize=2, maxPages=1, pageToken="{{ $json.cursor }}")
+    per_video = dict(keepOnlySet=True, assignments=[
+        dict(name="video", value="{{ $json.id }}"),
+        dict(name="source", value="{{ $('" + start + "').linked().source }}")])
     flow["nodes"].extend([
         dict(id="mapped", type="core.set", configJson=json.dumps(output)),
-        dict(id="next", type=kind, configJson=json.dumps(continuation))])
-    flow["edges"].extend([{"from": read, "to": "mapped"}, {"from": "mapped", "to": "next"}])
+        dict(id="next", type=kind, configJson=json.dumps(continuation)),
+        dict(id="videos", type="core.set", configJson=json.dumps(per_video))])
+    flow["edges"].extend([{"from": read, "to": "mapped"}, {"from": "mapped", "to": "next"},
+                          {"from": "next", "to": "videos"}])
     flow = save_and_reopen(call, flow)
     for node in flow["nodes"]:
         if node["type"] == kind:
@@ -59,12 +70,17 @@ def downstream(call, flow, kind, account, calls):
     inputs = [{"source": f"input-{i}"} for i in range(16)]
     calls.clear()
     data = execute(call, flow, inputs)
-    assert data(read) == [dict(videos=[dict(id=f"v{i}")], nextPageToken=f"next-{i}") for i in range(16)]
+    assert data(read) == [dict(videos=[dict(id=f"v{i}"), dict(id=f"other{i}")],
+                               nextPageToken=f"next-{i}") for i in range(16)]
     assert data("mapped") == [dict(first=f"v{i}", cursor=f"next-{i}", **item)
                               for i, item in enumerate(inputs)]
-    assert data("next") == [dict(videos=[dict(id=f"next-{i}")], nextPageToken=None) for i in range(16)]
+    # Input zero has no more videos. Each other input, including the next batch, has two.
+    expected = [dict(video=f"next-{i}-{suffix}", source=f"input-{i}")
+                for i in range(1, 16) for suffix in ("a", "b")]
+    assert data("next") == [dict(id=row["video"]) for row in expected]
+    assert data("videos") == expected
     assert len(calls) == 32
-    print("Reopened smoke draft: 16 linked inputs and 16 continuations passed", flush=True)
+    print("Smoke rows, 16 combined pages and 30 linked continuation rows passed", flush=True)
 
 
 def seed_previous(call, previous, oauth, legacy_provider):
@@ -109,6 +125,7 @@ def check_upgrade(call, previous, kind, account, calls):
     requests = calls.copy()
     assert len(requests) == 2 and len(original) == 1 and before == original
     config["credential"] = account
+    config["splitLiked"] = False  # Keep the prior page shape during the reviewed upgrade.
     selection = dict(nodeId="read", source=source, target=kind, configJson=json.dumps(config))
     review = call("FlowService/ReviewPluginUpgrade", flow=pinned, selection=[selection])
     assert review["diagnostics"][0]["status"] == "Ready", review["diagnostics"]
@@ -122,13 +139,18 @@ def check_upgrade(call, previous, kind, account, calls):
     assert draft["publishedVersion"] == pinned["publishedVersion"]
     calls.clear()
     assert execute(call, draft, INPUT)("read") == original
+    assert calls == requests
+    step["configJson"] = json.dumps(dict(config, splitLiked=True))
+    draft = save_and_reopen(call, draft)
+    calls.clear()
+    assert execute(call, draft, INPUT)("read") == original[0]["videos"]
     restored = call("VersionService/RestoreVersion", flowId=pinned["id"], version=pinned["publishedVersion"],
                     expectedDraftVersion=draft["draftVersion"])["flow"]
     assert restored["nodes"] == pinned["nodes"]
     assert calls == requests, (calls, requests)
     calls.clear()
     assert execute(call, restored, INPUT)("read") == before and calls == requests
-    print("Reviewed upgrade from", source, "identical two-page result and rollback passed", flush=True)
+    print("Reviewed upgrade from", source, "combined and individual output and rollback passed", flush=True)
 
 
 def check(args):
@@ -153,10 +175,11 @@ def check(args):
         token = query.get("pageToken", [""])[0]
         n = len(calls)
         if mode == "smoke":
-            assert query["maxResults"] == ["1"]
+            assert query["maxResults"] == ["2"]
             if token:
-                return 200, dict(items=[dict(id=token)])
-            return 200, dict(items=[dict(id=f"v{n-1}")], nextPageToken=f"next-{n-1}")
+                return 200, dict(items=[] if token == "next-0" else
+                                 [dict(id=token+"-a"), dict(id=token+"-b")])
+            return 200, dict(items=[dict(id=f"v{n-1}"), dict(id=f"other{n-1}")], nextPageToken=f"next-{n-1}")
         if mode == "mixed":
             if token == "input-15":
                 return 401, {"error": {"message": "access-youtube"}}
@@ -234,7 +257,7 @@ def check(args):
             "definition":{"edges":[{"from":"start","to":"read"}],"nodes":[
                 {"id":"start","type":"trigger.start","position":{"x":0,"y":0},"config":{}},
                 {"id":"read","type":kind,"position":{"x":270,"y":0},
-                 "config":{"operation":"listLiked","credential":"rustmation:credential:0","pageSize":1,"maxPages":1}}
+                 "config":{"operation":"listLiked","credential":"rustmation:credential:0","pageSize":2,"maxPages":1}}
             ]}}]}
         if not args.export_smoke:
             fixture = json.loads(Path("smoke.json").read_text())
@@ -261,14 +284,14 @@ def check(args):
                 failure, = result["failures"]
                 assert failure["error"].startswith("item 15:") and "HTTP 401" in failure["error"]
                 assert json.loads(result["itemsJson"]) == [
-                    dict(videos=[dict(id=item["cursor"])], nextPageToken=None)
+                    dict(id=item["cursor"])
                     for i, item in enumerate(inputs) if i != 15]
             else:
                 assert result["status"] == "failed" and "HTTP 401" in result["error"]
         print("Stop and collect at input 15 passed", flush=True)
         for mode, config, count, ok in [
             ("empty", {}, 1, True), ("pages", CONFIG, 2, True),
-            ("cursor", dict(CONFIG, maxPages=1), 1, True), ("ten", {"maxPages":10}, 10, True),
+            ("cursor", dict(CONFIG, maxPages=1), 1, True), ("ten", {"maxPages":10,"splitLiked":False}, 10, True),
             ("repeat", CONFIG, 1, False), ("bad-id", {}, 1, False),
             ("too-many", CONFIG, 1, False), ("bad-token", {"pageToken":"bad token"}, 0, False),
             ("quota", {}, 1, False), ("expired", {}, 1, False), ("rate", {}, 1, False),
@@ -291,13 +314,13 @@ def check(args):
                 assert expected[mode] in result.get("error",""), (mode,kind,result.get("error"))
             rows = json.loads(result.get("itemsJson") or "[]")
             if mode == "empty":
-                assert rows == [{"videos": [], "nextPageToken": None}]
+                assert rows == []
             if mode in ["pages", "cursor"]:
                 videos = []
                 for i in range(1, count + 1):
                     videos.extend([dict(id=f"v{i}", title="A", channelTitle="B", duration="PT3M"),
                                    dict(id=f"other{i}")])
-                assert rows == [dict(videos=videos, nextPageToken="next+/=" if count == 1 else None)]
+                assert rows == videos
             if mode == "ten":
                 assert rows == [dict(videos=[dict(id=f"v{n}_{i}") for n in range(1, 11)
                                                    for i in range(50)], nextPageToken="10")]

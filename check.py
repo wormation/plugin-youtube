@@ -61,7 +61,7 @@ def example(manifest, digest, packed):
     assert read["type"] == f"tenantpkg.youtube.youtube.liked@{manifest['version']}:{digest}", \
         "Stale smoke component pin: regenerate from the tested candidate"
     assert read["config"] == dict(credential="rustmation:credential:0", operation="listLiked",
-                                  pageSize=1, maxPages=1)
+                                  pageSize=2, maxPages=1)
     if packed:
         # Match Manifest::recipes using the packer's serialized field order.
         recipe = ["youtube", manifest["version"], list(bytes.fromhex(digest)),

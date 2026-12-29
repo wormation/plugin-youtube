@@ -8,7 +8,7 @@ one YouTube connection type. Each account has its own Google consent.
 
 1. Use Wormation 0.78.0 or later on the server, workers and Admin UI with
    protocol 0.3.0 active. Verify the bundle checksum and install version
-   0.3.0. Approve the YouTube credential and three HTTPS hosts:
+   0.4.0. Approve the YouTube credential and three HTTPS hosts:
    `accounts.google.com` for consent, `oauth2.googleapis.com` for token
    exchange and refresh, `youtube.googleapis.com` for API calls, searches
    and uploads. The plugin works independently of the retired Google provider.
@@ -92,22 +92,25 @@ includes the video ID. Check processing status in YouTube Studio.
 ## Example and pagination
 
 Import [smoke.json](smoke.json), select the authorized account, save and run
-with one input. It requests one liked video and makes no changes. The
-original `youtube.liked` operation (`listLiked`) combines requested pages
-in order. Increasing Page size to two can produce:
+with one input. **List liked videos** requests up to two videos and makes
+no changes. Each video becomes a separate row by default:
 
 ```json
-{"videos":[{"id":"a","title":"First"},{"id":"b"}],"nextPageToken":"p2"}
+[
+  {"id":"a","title":"First"},
+  {"id":"b","title":"Second"}
+]
 ```
 
-In Edit Fields, `{{ $json.videos[0].id }}` reads `a`. An empty result still
-sends one item, `{"videos":[],"nextPageToken":null}`. Check for videos before
-reading the first ID. Enable **One item per video** to send each video
-directly. Other paged lists return individual items by default. Turn off
-**One item per result** to receive `{"items":[…],"nextPageToken":"…"}`.
-An empty individual list emits no rows. Categories come in one response.
-When `{{ $json.nextPageToken }}` is nonempty, pass it as the next Starting
-page token. Stop on `null` to avoid starting again.
+Map `{{ $json.id }}` or `{{ $json.title }}` in the next step. An empty
+list emits zero rows. Increase **Maximum pages** to read more pages in
+order. Individual rows contain only video fields.
+
+For manual pagination, turn off **One item per video** to receive one
+`{"videos":[…],"nextPageToken":"p2"}` item per input, even for an empty
+list. On other paged lists, turn off **One item per result** to get `items`
+instead of `videos`. Pass `{{ $json.nextPageToken }}` as the next **Starting
+page token**. Stop on `null` to avoid starting again.
 
 Reads default to one page of up to 50 entries. Limits: ten pages, 512 KiB
 per API reply, 2 MiB of list metadata per input and 1,024 requests per
@@ -130,11 +133,17 @@ uploads accept up to 16 inputs. Worker deadlines and output limits apply.
 
 ## Upgrade and rollback
 
+**Breaking change in 0.4.0:** `listLiked` now returns individual videos
+when `splitLiked` is omitted. Explicit `true` and `false` settings are
+preserved. On 0.3.0 you can already enable **One item per video**.
+
 Install and approve this version separately. Create a new read-only
-connection and choose it during the reviewed draft upgrade. Existing
-`listLiked` settings, defaults, projections and cursors work
-unchanged. Reopen the draft, check the channel and downstream mappings
-before publishing. Retain the prior installation, credentials and grants
+connection and choose it during the reviewed draft upgrade. For flows
+that read `{{ $json.videos[0].id }}` or `{{ $json.nextPageToken }}`, turn
+off **One item per video** (`splitLiked: false`) to keep the previous
+output. To process each video, enable it and map `{{ $json.id }}`. Check
+the number of downstream actions before publishing, especially for writes.
+Retain the prior installation, credentials and grants
 for pinned flows and queued runs. For legacy provider installations, keep
 the existing provider available. Restore a previous revision to roll back.
 Avoid replaying downstream writes.

@@ -159,8 +159,8 @@ fn reads() -> Value {
             "showIf":{"operation":PAGED},"description":"1–10 pages per input. The node stops at the last page. Limit the total to 1,024 requests."}),
         json!({"name":"pageToken","label":"Starting page token","type":"string","expression":true,"default":"",
             "showIf":{"operation":PAGED},"description":"Leave blank to start. To continue, use nextPageToken from the same query. Stop at null."}),
-        json!({"name":"splitLiked","label":"One item per video","type":"boolean","runtimeExpression":false,"default":false,
-            "showIf":{"operation":["listLiked"]},"description":"Off keeps videos and nextPageToken together. On emits individual videos without the cursor."}),
+        json!({"name":"splitLiked","label":"One item per video","type":"boolean","runtimeExpression":false,"default":true,
+            "showIf":{"operation":["listLiked"]},"description":"Map each video with {{ $json.id }}. Turn off to receive one item with videos and nextPageToken, even when the list is empty."}),
         json!({"name":"splitItems","label":"One item per result","type":"boolean","runtimeExpression":false,"default":true,
             "showIf":{"operation":["listVideos","listChannels","listPlaylists","listPlaylistItems"]},
             "description":"Turn off to receive one object with items and nextPageToken, including when there are no results."})

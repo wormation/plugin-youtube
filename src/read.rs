@@ -214,11 +214,12 @@ pub fn run(op: &str, input: &Input, fetch: &mut Fetch) -> Result<Vec<Value>, Str
     }
     let count = pages(op, input.config)?;
     let page_size = limit(input.config, "pageSize", 50, 50)?;
-    let split = if op == "listLiked" {
-        input.flag("splitLiked", false)?
+    let (split_key, list_key) = if op == "listLiked" {
+        ("splitLiked", "videos")
     } else {
-        input.flag("splitItems", true)?
+        ("splitItems", "items")
     };
+    let split = input.flag(split_key, true)?;
     let base = list_url(op, input)?;
     let mut token = input.text("pageToken")?;
     if !valid(&token) {
@@ -273,9 +274,8 @@ pub fn run(op: &str, input: &Input, fetch: &mut Fetch) -> Result<Vec<Value>, Str
     if split {
         return Ok(results);
     }
-    let key = if op == "listLiked" { "videos" } else { "items" };
     Ok(vec![
-        json!({(key):results,"nextPageToken":(!token.is_empty()).then_some(token)}),
+        json!({(list_key):results,"nextPageToken":(!token.is_empty()).then_some(token)}),
     ])
 }
 
@@ -347,17 +347,16 @@ mod tests {
         config: &Value,
         token: String,
         mut fetch: impl FnMut(&host::HttpRequest) -> Result<host::HttpResponse, String>,
-    ) -> Result<String, String> {
+    ) -> Result<Vec<Value>, String> {
         let render = |_: &str| Ok(token.clone());
-        Ok(run(
+        run(
             "listLiked",
             &Input {
                 config,
                 render: &render,
             },
             &mut fetch,
-        )?[0]
-            .to_string())
+        )
     }
     fn reply(body: Value) -> host::HttpResponse {
         host::HttpResponse {
@@ -385,18 +384,30 @@ mod tests {
         );
     }
     #[test]
-    fn projection_and_continuation() {
-        let result=liked(&json!({}),"a+/=".into(),|req|{
+    fn liked_videos_default_to_projected_rows_even_with_a_cursor() {
+        let rows = liked(&json!({}), "a+/=".into(), |req| {
             assert!(req.url.ends_with("&pageToken=a%2B%2F%3D"));
-            Ok(reply(json!({"items":[{"id":"a","snippet":{"title":"First","tags":["omit"]},"contentDetails":{"duration":"PT2M"}},{"id":"b"}],"nextPageToken":"z"})))
-        }).unwrap();
+            Ok(reply(json!({
+                "items":[
+                    {"id":"a","snippet":{"title":"First","description":"","tags":["omit"]},
+                     "contentDetails":{"duration":"PT2M"}},
+                    {"id":"b","snippet":{"channelTitle":"Studio","channelId":"UC2",
+                     "publishedAt":"2026-01-02T03:04:05Z"}}
+                ],
+                "nextPageToken":"z"
+            })))
+        })
+        .unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(&result).unwrap(),
-            json!({"videos":[{"id":"a","title":"First","duration":"PT2M"},{"id":"b"}],"nextPageToken":"z"})
+            rows,
+            [
+                json!({"id":"a","title":"First","description":"","duration":"PT2M"}),
+                json!({"id":"b","channelTitle":"Studio","channelId":"UC2","publishedAt":"2026-01-02T03:04:05Z"})
+            ]
         );
     }
     #[test]
-    fn empty_page_is_one_result() {
+    fn empty_liked_page_only_emits_an_item_in_combined_mode() {
         let mut calls = 0;
         let result = liked(&json!({}), String::new(), |req| {
             calls += 1;
@@ -406,15 +417,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, 1);
+        assert!(result.is_empty());
+        let config = json!({"splitLiked":false});
         assert_eq!(
-            serde_json::from_str::<Value>(&result).unwrap(),
-            json!({"videos":[], "nextPageToken":null})
+            liked(&config, String::new(), |_| Ok(reply(json!({})))).unwrap(),
+            [json!({"videos":[], "nextPageToken":null})]
         );
     }
 
     #[test]
     fn two_pages_keep_order_duplicates_and_last_cursor() {
-        let config = json!({"maxPages":2,"pageSize":2});
+        let config = json!({"maxPages":2,"pageSize":2,"splitLiked":false});
         let mut calls = 0;
         let result = liked(&config, "start".into(), |req| {
             calls += 1;
@@ -437,8 +450,8 @@ mod tests {
         .unwrap();
         assert_eq!(calls, 2);
         assert_eq!(
-            serde_json::from_str::<Value>(&result).unwrap(),
-            json!({"videos":[{"id":"b"},{"id":"a"},{"id":"a"},{"id":"c"}],"nextPageToken":"p3"})
+            result,
+            [json!({"videos":[{"id":"b"},{"id":"a"},{"id":"a"},{"id":"c"}],"nextPageToken":"p3"})]
         );
     }
 

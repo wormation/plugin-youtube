@@ -51,6 +51,11 @@ fn validate_all_forms_and_allowed_choices() {
         }
         assert_eq!(fields[0]["name"], "resource");
         assert_eq!(fields[1]["name"], "operation");
+        if node.kind == READ {
+            let split = fields.iter().find(|f| f["name"] == "splitLiked").unwrap();
+            assert_eq!(split["default"], true);
+            assert_eq!(split["showIf"], json!({"operation":["listLiked"]}));
+        }
         for option in fields[1]["options"].as_array().unwrap() {
             let config = json!({"resource":option["parents"][0],"operation":option["value"]});
             assert_eq!(
@@ -198,18 +203,25 @@ fn liked_output_ignores_the_other_list_setting() {
             json!({"items":[{"id":"a"},{"id":"b"}],"nextPageToken":"p2"}),
         ))
     };
-    let old = run(READ, json!({"splitItems":true}), &mut get).unwrap();
-    assert_eq!(
-        old,
-        [json!({"videos":[{"id":"a"},{"id":"b"}],"nextPageToken":"p2"})]
-    );
-    let split = run(
+    let combined = run(
         READ,
-        json!({"splitLiked":true,"splitItems":false}),
+        json!({"splitLiked":false,"splitItems":true}),
         &mut get,
     )
     .unwrap();
-    assert_eq!(split, [json!({"id":"a"}), json!({"id":"b"})]);
+    assert_eq!(
+        combined,
+        [json!({"videos":[{"id":"a"},{"id":"b"}],"nextPageToken":"p2"})]
+    );
+    for config in [
+        json!({"operation":"listLiked","splitItems":false}),
+        json!({"splitLiked":true,"splitItems":false}),
+    ] {
+        assert_eq!(
+            run(READ, config, &mut get).unwrap(),
+            [json!({"id":"a"}), json!({"id":"b"})]
+        );
+    }
     assert!(run(READ, json!({"splitLiked":"false"}), &mut |_| panic!()).is_err());
 }
 

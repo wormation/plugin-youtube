@@ -7,7 +7,7 @@
       "name": "YouTube · liked videos",
       "credentials": [
         {
-          "type": "plugin:4c824c04f58d663472880e06c96c86e9be032e1386227b0c4daf441dfaabd490",
+          "type": "plugin:34d54b6c9caa4a883992e4e430cc2a84e0d49c6a3f7b2621dc1b5ddbd46bef5c",
           "name": "YouTube smoke account"
         }
       ],
@@ -35,7 +35,7 @@
           },
           {
             "id": "read",
-            "type": "tenantpkg.youtube.youtube.liked@0.3.0:deffa52766810885a100332c1d4a9640ef4ca4b47afd2bc468f3d2a387bdea75",
+            "type": "tenantpkg.youtube.youtube.liked@0.4.0:d807ea5417c5ed66686b108bf34ab6638d8c7eb9d2a163ac8dfb56bbccf6e1a8",
             "position": {
               "x": 270,
               "y": 0
@@ -43,7 +43,7 @@
             "config": {
               "operation": "listLiked",
               "credential": "rustmation:credential:0",
-              "pageSize": 1,
+              "pageSize": 2,
               "maxPages": 1
             }
           }

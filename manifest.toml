@@ -1,5 +1,5 @@
 id = "youtube"
-version = "0.3.0"
+version = "0.4.0"
 kinds = ["youtube.liked", "youtube.manage", "youtube.upload"]
 icon = "plugin:youtube"
 protocol = "0.3.0"
